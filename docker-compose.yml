@@ -1,0 +1,126 @@
+version: '3.8'
+
+# Definición de todos los servicios (contenedores)
+services:
+
+  # 1. Base de Datos PostgreSQL
+  postgresdb:
+    image: postgres:15-alpine
+    container_name: postgresdb
+    # Los puertos NO se exponen al host (solo son accesibles en la red interna)
+    # ports:
+    #   - "5432:5432"
+    environment:
+      # Configuramos las credenciales según tu configuración
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: 12345678
+    volumes:
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: always
+
+  # 2. Broker de Mensajería RabbitMQ
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: rabbitmq
+    # El puerto 5672 es para AMQP (comunicación con Spring Boot)
+    # El puerto 15672 es para la UI de administración (opcional)
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    restart: always
+
+  # 3. Servidor de Descubrimiento (Eureka)
+  discovery-server:
+    container_name: discovery-server
+    build:
+      context: . # Usa el Dockerfile en la raíz
+      args:
+        # Pasa el nombre del módulo para que el Dockerfile encuentre el JAR
+        SERVICE_NAME: discovery-server
+    # Mapea el puerto del contenedor (8761) al puerto del host (8761)
+    ports:
+      - "8761:8761"
+    # El JAR se ejecuta por defecto en el puerto 8761, no es necesario mapearlo
+    restart: always
+
+  # 4. Microservicio Profiles
+  profiles-service:
+    container_name: profiles-service
+    build:
+      context: .
+      args:
+        SERVICE_NAME: Profiles-Platform
+    # El JAR se ejecuta por defecto en el puerto 8081
+    # No se expone el puerto al host, solo se accede vía Gateway
+    # ports:
+    #   - "8081:8081"
+    environment:
+      # Sobrescribimos las variables de configuración
+      # IMPORTANTE: Ahora apunta al nombre del servicio Docker (discovery-server)
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka/
+      # IMPORTANTE: Ahora apunta al nombre del servicio Docker (rabbitmq)
+      SPRING_RABBITMQ_HOST: rabbitmq
+      # IMPORTANTE: Ahora apunta al nombre del servicio Docker (postgresdb)
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgresdb:5432/profiles
+      SPRING_DATASOURCE_USERNAME: postgres
+      SPRING_DATASOURCE_PASSWORD: 12345678
+    depends_on:
+      discovery-server:
+        condition: service_started
+      postgresdb:
+        condition: service_healthy # Espera a que la BD esté lista
+    restart: always
+    command: ["/bin/sh", "-c", "sleep 15 && java -jar /app/app.jar"]
+
+  # 5. Microservicio Authors
+  authors-service:
+    container_name: authors-service
+    build:
+      context: .
+      args:
+        SERVICE_NAME: autores-platform
+    # El JAR se ejecuta por defecto en el puerto 8082
+    environment:
+      # IMPORTANTE: Ahora apunta al nombre del servicio Docker (discovery-server)
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka/
+      # IMPORTANTE: Ahora apunta al nombre del servicio Docker (rabbitmq)
+      SPRING_RABBITMQ_HOST: rabbitmq
+      # IMPORTANTE: Ahora apunta al nombre del servicio Docker (postgresdb)
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgresdb:5432/authors
+      SPRING_DATASOURCE_USERNAME: postgres
+      SPRING_DATASOURCE_PASSWORD: 12345678
+    depends_on:
+      discovery-server:
+        condition: service_started
+      postgresdb:
+        condition: service_healthy
+    restart: always
+    command: ["/bin/sh", "-c", "sleep 15 && java -jar /app/app.jar"]
+
+  # 6. API Gateway
+  gateway-server:
+    container_name: gateway-server
+    build:
+      context: .
+      args:
+        SERVICE_NAME: api-gateway
+    # Expone el puerto 8080 del Gateway al puerto 8080 del host.
+    ports:
+      - "8080:8080"
+    environment:
+      # IMPORTANTE: Ahora apunta al nombre del servicio Docker (discovery-server)
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka/
+    depends_on:
+      # El Gateway necesita a Eureka y a los microservicios para funcionar
+      discovery-server:
+        condition: service_started
+      profiles-service:
+        condition: service_started
+      authors-service:
+        condition: service_started
+    restart: always
